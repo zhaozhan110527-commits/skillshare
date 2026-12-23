@@ -413,3 +413,65 @@ func TestMutate_ReplayedRevisionIsStale(t *testing.T) {
 		t.Fatalf("replay must not duplicate: %d", n)
 	}
 }
+
+func TestSync_ReplaceNeverDeletesAnUnrelatedHookAtTheOldPosition(t *testing.T) {
+	e := newEnv(t)
+	path := filepath.Join(e.home, ".claude", "settings.json")
+	save(t, e.service, Mutation{Name: "guard", Entry: entry(t, claudeEntry)})
+
+	// The user removes Skillshare's hook by hand; their own hook, which stood
+	// below it, now stands where Skillshare last wrote (index 0).
+	write(t, path, `{"hooks":{"PreToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"echo mine"}]}]}}`)
+	save(t, e.service, Mutation{Name: "guard", Entry: entry(t, claudeEntry), Replace: true})
+
+	got := read(t, path)
+	if !strings.Contains(got, "echo mine") || !strings.Contains(got, "echo guard") {
+		t.Fatalf("replace must add a new registration and keep the user's hook:\n%s", got)
+	}
+	if n := len(events(t, path, true)["PreToolUse"]); n != 2 {
+		t.Fatalf("want the user's hook plus a new registration, got %d groups:\n%s", n, got)
+	}
+}
+
+func TestSync_ReplaceFindsTheEditedHookInsteadOfTakingTheOneAboveIt(t *testing.T) {
+	e := newEnv(t)
+	path := filepath.Join(e.home, ".claude", "settings.json")
+	save(t, e.service, Mutation{Name: "guard", Entry: entry(t, claudeEntry)})
+
+	// The user adds their own hook above Skillshare's and edits the timeout
+	// of Skillshare's, so the recorded position now holds the user's hook
+	// and the edited registration stands below it.
+	write(t, path, `{"hooks":{"PreToolUse":[`+
+		`{"matcher":"Edit","hooks":[{"type":"command","command":"echo mine"}]},`+
+		`{"matcher":"Bash","hooks":[{"type":"command","command":"echo guard","timeout":9}]}]}}`)
+	save(t, e.service, Mutation{Name: "guard", Entry: entry(t, claudeEntry), Replace: true})
+
+	got := read(t, path)
+	if !strings.Contains(got, "echo mine") {
+		t.Fatalf("replace deleted the user's hook above the edited one:\n%s", got)
+	}
+	if n := strings.Count(got, "echo guard"); n != 1 {
+		t.Fatalf("the edited registration must be replaced, not duplicated (%d copies):\n%s", n, got)
+	}
+	if n := len(events(t, path, true)["PreToolUse"]); n != 2 {
+		t.Fatalf("want the user's hook plus the replaced registration, got %d groups:\n%s", n, got)
+	}
+}
+
+func TestSync_ReplaceStillTakesOverAnEditedHookAtItsOldPosition(t *testing.T) {
+	e := newEnv(t)
+	path := filepath.Join(e.home, ".claude", "settings.json")
+	save(t, e.service, Mutation{Name: "guard", Entry: entry(t, claudeEntry)})
+
+	// Same matcher, edited command, still where Skillshare wrote it.
+	write(t, path, strings.Replace(read(t, path), "echo guard", "echo edited", 1))
+	save(t, e.service, Mutation{Name: "guard", Entry: entry(t, claudeEntry), Replace: true})
+
+	got := read(t, path)
+	if strings.Contains(got, "echo edited") || !strings.Contains(got, "echo guard") {
+		t.Fatalf("replace must take over the edited registration in place:\n%s", got)
+	}
+	if n := len(events(t, path, true)["PreToolUse"]); n != 1 {
+		t.Fatalf("want one group after in-place replace, got %d:\n%s", n, got)
+	}
+}

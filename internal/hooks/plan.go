@@ -811,6 +811,127 @@ func (pl *planner) adoptSourceFiles(d *desired, state ledger) error {
 	return nil
 }
 
+// replaceCandidate picks the element --replace may take over for a wanted
+// registration whose recorded element no longer locates: the element at the
+// recorded index, but only while it is still recognizably the same hook (its
+// matcher or a handler command unchanged), or else the one unowned element
+// elsewhere that kept both, which is where an edited registration stands
+// after the user inserted a hook above it. Position alone never claims an
+// element: a hook of the user's that shifted into the recorded place is not
+// Skillshare's to delete, so -1 (add a new registration) is the answer then.
+func replaceCandidate(items []any, taken map[int]string, index int, want any) int {
+	if index >= 0 && index < len(items) && taken[index] == "" &&
+		(sameRegistration(items[index], want) || matcherlessEdit(items[index], want)) {
+		return index
+	}
+	found := -1
+	for i, item := range items {
+		if taken[i] != "" || !editedRegistration(item, want) {
+			continue
+		}
+		if found >= 0 {
+			return -1 // two alike: neither can be told from the user's own
+		}
+		found = i
+	}
+	return found
+}
+
+// sameRegistration reports whether two elements are recognizably one hook:
+// the same matcher, or a handler running the same command (or prompt or URL).
+func sameRegistration(a, b any) bool {
+	if matcher, ok := hookMatcher(a); ok {
+		if other, ok := hookMatcher(b); ok && matcher == other {
+			return true
+		}
+	}
+	return shareIdentity(a, b)
+}
+
+// matcherlessEdit covers an event whose registrations take no matcher (Stop,
+// say): an edited command there leaves neither matcher nor command to
+// recognize, so at the recorded position the handler shape is what remains.
+// Away from that position it proves nothing and is not used.
+func matcherlessEdit(a, b any) bool {
+	if _, ok := hookMatcher(a); ok {
+		return false
+	}
+	if _, ok := hookMatcher(b); ok {
+		return false
+	}
+	handlersA, handlersB := hookHandlers(a), hookHandlers(b)
+	if len(handlersA) == 0 || len(handlersA) != len(handlersB) {
+		return false
+	}
+	for i := range handlersA {
+		if handlersA[i]["type"] != handlersB[i]["type"] {
+			return false
+		}
+	}
+	return true
+}
+
+// editedRegistration is the stricter test for an element away from the
+// recorded position: matcher (or its absence on both) and a handler identity
+// both survived the edit, as a timeout change leaves them.
+func editedRegistration(a, b any) bool {
+	matcherA, hasA := hookMatcher(a)
+	matcherB, hasB := hookMatcher(b)
+	if hasA != hasB || matcherA != matcherB {
+		return false
+	}
+	return shareIdentity(a, b)
+}
+
+func hookMatcher(item any) (string, bool) {
+	obj, ok := item.(map[string]any)
+	if !ok {
+		return "", false
+	}
+	matcher, ok := obj["matcher"].(string)
+	return matcher, ok
+}
+
+func shareIdentity(a, b any) bool {
+	identities := map[string]bool{}
+	for _, identity := range registrationIdentities(a) {
+		identities[identity] = true
+	}
+	for _, identity := range registrationIdentities(b) {
+		if identities[identity] {
+			return true
+		}
+	}
+	return false
+}
+
+// registrationIdentities lists what an element's handlers run: their
+// commands, or a prompt or URL handler's target.
+func registrationIdentities(item any) []string {
+	var out []string
+	for _, handler := range hookHandlers(item) {
+		out = append(out, handlerCommands(handler)...)
+		for _, key := range []string{"prompt", "url"} {
+			if value, ok := handler[key].(string); ok && value != "" {
+				out = append(out, value)
+			}
+		}
+	}
+	return out
+}
+
+// describeRegistration names an element for the preview, so --replace shows
+// the command it will remove instead of only saying a registration changed.
+func describeRegistration(item any) string {
+	if identities := registrationIdentities(item); len(identities) > 0 {
+		return strings.Join(identities, ", ")
+	}
+	if matcher, ok := hookMatcher(item); ok {
+		return "matcher " + matcher
+	}
+	return ""
+}
+
 func (pl *planner) planShared(path, target, root string, want []wantElement, state ledger) (*filePlan, error) {
 	s, p, owner := pl.s, pl.p, pl.source.ConfigPath
 	agent := s.agentOf(target)
@@ -944,23 +1065,41 @@ func (pl *planner) planShared(path, target, root string, want []wantElement, sta
 				continue
 			}
 			op := elementOp{Key: key, Event: w.event, Index: -1, Value: w.value}
-			if i := r.Index; i < len(items) && taken[w.event][i] == "" {
-				// The edited registration sits where Skillshare last wrote it and no one
-				// owns it: replace it in place rather than adding a second one. For
-				// Antigravity that place is the block's name.
+			note := "replacing a registration changed outside Skillshare"
+			if agent == "antigravity" {
+				if i := r.Index; i < len(items) && taken[w.event][i] == "" {
+					// For Antigravity that place is the block's name.
+					op.Index, op.Before = i, items[i]
+					if taken[w.event] == nil {
+						taken[w.event] = map[int]string{}
+					}
+					taken[w.event][i] = key
+				} else if len(items) > 0 {
+					pl.note(target, path, w.root, w.entry, "conflict", "a hook with this name is managed by another Skillshare config")
+					continue
+				}
+			} else if i := replaceCandidate(items, taken[w.event], r.Index, w.value); i >= 0 {
+				// Replace the edited registration in place rather than adding a
+				// second one, and name what is being removed in the preview.
 				op.Index, op.Before = i, items[i]
 				if taken[w.event] == nil {
 					taken[w.event] = map[int]string{}
 				}
 				taken[w.event][i] = key
-			} else if agent == "antigravity" && len(items) > 0 {
-				pl.note(target, path, w.root, w.entry, "conflict", "a hook with this name is managed by another Skillshare config")
-				continue
+				if removed := describeRegistration(items[i]); removed != "" {
+					note += ": " + removed
+				}
+			} else {
+				// The registration Skillshare wrote is gone, and whatever now
+				// stands at its old position is not it (the user's own hook
+				// shifted into that place, say). Add a new registration and
+				// leave every other hook alone.
+				note = "adding a new registration; the one Skillshare wrote was removed outside Skillshare"
 			}
 			f.ops = append(f.ops, op)
 			p.state.Records[key] = next
 			touch(w.root, w.entry, w.event, op.Before, w.value)
-			pl.note(target, path, w.root, w.entry, "update", "replacing a registration changed outside Skillshare")
+			pl.note(target, path, w.root, w.entry, "update", note)
 			continue
 		}
 		identical, other := -1, ""
