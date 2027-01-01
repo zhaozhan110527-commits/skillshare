@@ -30,7 +30,30 @@ func GlobalPathError(path string) error {
 	return nil
 }
 
+// globalSourcePathErrors refuses a relative source folder in a global
+// config: read from wherever sync runs, it would name another folder
+// there (#1933). Project sources stay relative to the project root.
+func globalSourcePathErrors(cfg *Config) []string {
+	var problems []string
+	for _, source := range []struct{ name, path string }{
+		{"sources.skills", cfg.Sources.Skills},
+		{"source", cfg.Source},
+		{"sources.agents", cfg.Sources.Agents},
+		{"agents_source", cfg.AgentsSource},
+		{"sources.extras", cfg.Sources.Extras},
+		{"extras_source", cfg.ExtrasSource},
+	} {
+		if err := GlobalPathError(source.path); err != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", source.name, err))
+		}
+	}
+	return problems
+}
+
 func globalConfigPathError(cfg *Config) error {
+	if problems := globalSourcePathErrors(cfg); len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
 	for name, target := range cfg.Targets {
 		if err := GlobalPathError(target.SkillsConfig().Path); err != nil {
 			return fmt.Errorf("target %q skills: %w", name, err)
@@ -63,6 +86,8 @@ func ValidateConfigForSync(cfg *Config) (warnings []string, invalid map[string]e
 
 	// A key the reader does not know is ignored silently; name it instead.
 	warnings = append(warnings, cfg.UnknownKeyWarnings()...)
+
+	errs = append(errs, globalSourcePathErrors(cfg)...)
 
 	// Source path validation checks the effective source, including the default
 	// <BaseDir>/skills fallback when source/sources.skills are omitted.

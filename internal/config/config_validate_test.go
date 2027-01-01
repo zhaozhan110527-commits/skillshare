@@ -734,3 +734,26 @@ func TestProjectNamingError_IgnoresProjectFilters(t *testing.T) {
 		t.Fatalf("err = %v, want nil", err)
 	}
 }
+
+func TestValidateConfigForSync_RelativeGlobalSourceIsRefused(t *testing.T) {
+	// A relative source in an existing global config means a different
+	// folder wherever sync happens to run (#1933), even when a folder
+	// with that name exists in the working directory.
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	for name, cfg := range map[string]*Config{
+		"sources.skills": {Sources: GlobalSources{Skills: "./skills"}, Targets: map[string]TargetConfig{}},
+		"legacy source":  {Source: "./skills", Targets: map[string]TargetConfig{}},
+		"sources.agents": {Source: dir, Sources: GlobalSources{Agents: "./agents"}, Targets: map[string]TargetConfig{}},
+	} {
+		if _, _, err := ValidateConfigForSync(cfg); err == nil || !strings.Contains(err.Error(), "absolute path") {
+			t.Errorf("%s: err = %v, want a relative-source refusal", name, err)
+		}
+		if _, err := ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "absolute path") {
+			t.Errorf("%s: ValidateConfig err = %v, want a relative-source refusal", name, err)
+		}
+	}
+}
